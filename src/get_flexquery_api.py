@@ -118,6 +118,15 @@ def _elapsed(t_start: float) -> str:
     return f"{time.monotonic() - t_start:.1f}s"
 
 
+# Zusatz für Fehler, die IBKR nicht noch einmal versucht (z.B. 1011 "Service account is inactive",
+# ungültiges Token, gelöschte Query). Bewusst ohne "Versuch x/5": es folgt kein weiterer Versuch.
+_PERMANENT_HINT = (
+    "dauerhafter Fehler, keine Wiederholung — Token/Query in IBKR_FLEX_QUERIES (.env) prüfen; "
+    "eine nicht mehr gültige Query dort entfernen, denn jede fehlgeschlagene Anfrage zählt bei "
+    "IBKR für die Sperre 1025"
+)
+
+
 def _send_request(token: str, query_id: str, logger) -> tuple[str, str]:
     """
     Schritt 1: Stellt Anfrage an IBKR.
@@ -173,8 +182,7 @@ def _send_request(token: str, query_id: str, logger) -> tuple[str, str]:
             continue
 
         raise RuntimeError(
-            f"SendRequest fehlgeschlagen [{last_error_code}]: {last_error_msg} "
-            f"(Versuch {attempt}/{MAX_RETRIES}, nach {_elapsed(t_start)})"
+            f"SendRequest fehlgeschlagen [{last_error_code}]: {last_error_msg} ({_PERMANENT_HINT})"
         )
 
     raise RuntimeError(
@@ -228,8 +236,7 @@ def _get_statement(token: str, ref_code: str, get_url: str, query_id: str, logge
             # Erst bei echten Fehlern (z.B. falsches Token, ungültige QID) abbrechen
             error_msg = root.findtext("ErrorMessage")
             raise RuntimeError(
-                f"GetStatement fehlgeschlagen [{err_code}]: {error_msg} "
-                f"(Versuch {attempt}/{MAX_RETRIES}, nach {_elapsed(t_start)})"
+                f"GetStatement fehlgeschlagen [{err_code}]: {error_msg} ({_PERMANENT_HINT})"
             )
 
         # Sanity-Check: alles, was hier ankommt, sollte echtes FlexQuery-XML sein.
