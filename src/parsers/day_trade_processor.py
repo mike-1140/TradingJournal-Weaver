@@ -1,7 +1,7 @@
 import pandas as pd
 from src.utils.div_utils import to_decimal
 from src.utils.div_utils import compute_checksum, parse_datetime_flex
-from src.utils.corporate_utils import SPLIT_TYPES, get_split_info
+from src.utils.corporate_utils import SPLIT_TYPES
 import uuid
 
 
@@ -245,7 +245,9 @@ def extract_corporateaction_for_db(stmt, logger):
             "transactionType": c.get("type"),
             "source": "split",
             "is_split": c.get("type") in SPLIT_TYPES,
-            "split_type": get_split_info(c.get("type")),
+            # Typ jeder CorporateAction (RS/SS/FS, IC, TC, ...) — process_ibkr_trades.py
+            # entscheidet danach über Split, Umbenennung oder Stopp bei unbekanntem Typ
+            "split_type": c.get("type") or None,
             # "is_split": c.get("type") in ["RS", "SS", "FS"],  # "Split", "Reverse Split", "Forward Split"
             # "split_type": c.get("type") if c.get("type") in ["RS", "SS", "FS"] else None,
             "actionID": c.get("actionID"),

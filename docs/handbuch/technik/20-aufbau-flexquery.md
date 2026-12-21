@@ -101,12 +101,15 @@ gemeinsame `linkID` (siehe [Architektur und Import-Pipeline](10-architektur-und-
 
 ### `CorporateAction` (`extract_corporateaction_for_db`)
 
-`type` (z. B. `RS` = Reverse Split, `FS`/`SS` = Split), `actionID`, `reportDate`, `description`,
+`type` (z. B. `RS` = Reverse Split, `FS`/`SS` = Split, `IC` = neue ISIN/neues Kürzel,
+`TC` = Übernahme gegen Bargeld), `actionID`, `reportDate`, `description`,
 `symbol`, `conid`, `isin`, `assetCategory`, `subCategory`, `quantity`, `proceeds`, `currency`,
 `fxRateToBase`, `multiplier`, `underlyingConid`, `underlyingSymbol`.
 
-Aus Splits passt die Verarbeitung Menge und Einstandspreis aller offenen Tranchen an (siehe
-[Architektur und Import-Pipeline](10-architektur-und-pipeline.md), Fall SPLIT).
+Aus Splits passt die Verarbeitung Menge und Einstandspreis aller offenen Tranchen an, bei `IC`
+bucht sie die Tranchen auf das neue Papier um; andere Typen halten die Verarbeitung an (siehe
+[Architektur und Import-Pipeline](10-architektur-und-pipeline.md), Fall SPLIT und Fall
+UMBENENNUNG).
 
 ## 3. Mail- und API-Query
 

@@ -391,13 +391,19 @@ Kursbewegungen — ist nicht umgesetzt: keine Tranchen, kein P&L, keine Kampagne
 
 **CorporateActions (`extract_corporateaction_for_db`):**
 
-| IBKR-Type | Bedeutung |
-|---|---|
-| `RS` | Reverse Split |
-| `SS` | Stock Split (Forward) |
-| `FS` | Forward Split |
-| `DI` | Dividende |
-| `TC` | Takeover / Merger |
+| IBKR-Type | Bedeutung | Verarbeitung |
+|---|---|---|
+| `RS` | Reverse Split | Fall SPLIT |
+| `SS` | Stock Split (Forward) | Fall SPLIT |
+| `FS` | Forward Split | Fall SPLIT |
+| `IC` | neue ISIN/CUSIP, oft neues Kürzel | Fall UMBENENNUNG |
+| `TC` | Übernahme gegen Bargeld | normaler Schließ-Trade (siehe Fall UMBENENNUNG) |
+| alle anderen (z. B. `DI` Dividende, Spin-off) | — | **Stopp** des Environments |
+
+Der Typ steht in `trades_raw.split_type` — seit 2026-12-21 für **jede** Kapitalmaßnahme, vorher
+nur für Splits; `is_split=1` weiterhin nur für `RS`/`SS`/`FS`. Die Listen stehen an einer Stelle
+in `src/utils/corporate_utils.py` (`SPLIT_TYPES`, `SYMBOL_CHANGE_TYPES`, `CASH_MERGER_TYPES`,
+`KNOWN_CORPORATE_ACTION_TYPES`).
 
 ### 5.4 Options-Strategie-Erkennung: `option_strategies.py`
 
@@ -588,6 +594,9 @@ Handelstag), relevant ist es beim Nachholen von Altdaten nach dem ersten produkt
 lange liegengebliebenen Dateien (z. B. unbekannte `accountId`, später in `accounts.toml`
 ergänzt). Kampagnen-Ablauf (`close_old_pending_campaigns`) und PENDING→CLOSED richten sich
 dagegen nach Trade-Datum (`reference_date` = erster Trade des Laufs), nicht nach `now()`.
+Ein zweiter Guard (`find_unknown_corporate_actions()`, seit 2026-12-21) hält das Environment
+ebenso an (Exit-Code 1), wenn eine unverarbeitete Kapitalmaßnahme einen Typ hat, den die
+Verarbeitung nicht kennt, oder gar keinen (vor 2026-12-21 importiert) — siehe Fall UMBENENNUNG.
 **Korrektur:** Neuaufbau per `reset_IBKR_DB.py` + `--from-summary` (Summary ist nach `fromDate`
 sortiert). `reset_IBKR_DB.py` legt dabei u. a. auch `trade_planner`, `trade_planner_legs` und
 `account_snapshots` neu an — Trade-Log-Einträge vorher sichern, Snapshots durch Zurücklegen der
@@ -753,6 +762,15 @@ Fallback in `get_open_trades()` nicht ein, weil das Symbol gleich bleibt.
 Die neue Menge kann krumm werden (27,68 CYN-Aktien) — sie wird so übernommen, wie IBKR sie
 liefert.
 
+**Reverse Split mit offener Option** (PAPER, OMEX 1:25 am 29.10.2026, Bull Put Spread 1/1,5
+offen, Zuteilung und Ausübung am 18.12.2026): IBKR bucht für die Optionen **keine**
+`CorporateAction`. Die `conid` bleibt, nur der Name ändert sich (`AOMC1 261218P00001000`,
+Basiswert `OMEX1`); `strike` und `multiplier` (100) bleiben, der Kontrakt liefert aber nur noch
+4 statt 100 Aktien (100 / 25). Zuteilung und Ausübung kommen als 4 Aktien zum Preis
+Strike × 100 / 4 (Strike 1 → 25). Verfall, Zuteilung und Rückkauf finden die alte Tranche über
+den `conid`-Rückfall in `get_open_trades()`, die Kampagne über `_campaign_row()` (siehe Fall
+UMBENENNUNG).
+
 **Grenzen (gegen Code und Echtdaten geprüft):**
 
 - **Optionen auf die gesplittete Aktie** werden erkannt (`is_split=1`), aber offene
@@ -763,13 +781,58 @@ liefert.
   neuem Strike (37,5/42,5), `quantity` nur der **Zuwachs** (+1 beim Long, −1 beim Short), `conid`
   unverändert. Das Paar-Schema behandelt die zwei Legs dann als altes und neues Symbol (Faktor 1,
   also keine Umstellung). Der Verfall am 19.12. mit je 2 Kontrakten trifft über den
-  `conid`-Rückfall die alte Tranche mit 1 Kontrakt. Für **Reverse Splits** mit offener Option
-  liegen noch keine Daten vor.
+  `conid`-Rückfall die alte Tranche mit 1 Kontrakt. Reverse Split mit offener Option: siehe oben,
+  dort liefert IBKR keine Options-Zeilen, das Problem tritt nicht auf.
 - **Mehr als zwei Zeilen je `actionID`** (z. B. mehrere Options-Strikes in einer
   Kapitalmaßnahme) passen nicht ins Paar-Schema; ab der dritten Zeile beginnt ein neues Paar.
-- **Andere Kapitalmaßnahmen** (Fusion, Spin-off, Symbolwechsel) bekommen `is_split=0` und
-  würden wie normale Trades (Preis 0) durch die FIFO-Logik laufen — eine eigene Behandlung gibt
-  es nicht. In den Echtdaten bisher nicht vorgekommen.
+- **Andere Kapitalmaßnahmen:** siehe Fall UMBENENNUNG (Umbenennung, Übernahme gegen Bargeld,
+  Stopp bei allen übrigen Typen).
+
+#### Fall UMBENENNUNG: neue ISIN oder neues Kürzel (`IC`)
+
+**Woher die Daten kommen:** wie beim Split ein Paar `CorporateAction`-Zeilen mit derselben
+`actionID`, Typ `IC`: das alte Papier geht raus (negative Menge), das neue kommt rein (positive
+Menge, gleiche Stückzahl, neue `conid`). Preis, `netCash` und `fifoPnlRealized` sind 0. Beispiel
+aus echten Daten (PAPER, 10.12.2026): `OMEX −16` / `AOMC +16`, Beschreibung
+„OMEX(US6761183002) CUSIP/ISIN CHANGE TO (US0287101010)“.
+
+**Verarbeitung** (`process_ibkr_trades.py`, wie der Split vor der Kampagnenlogik):
+
+```
+1. _handle_symbol_change(): Zeilen je actionID puffern; beide erst als verarbeitet
+     markieren, wenn das Paar vollständig ist (sonst bleibt die Zeile für den nächsten Lauf,
+     mit Warnung im Log)
+2. process_symbol_change() (eine Transaktion):
+     offene Tranchen des alten Papiers (Symbol, Rückfall conid)
+       → symbol, underlyingSymbol, conid des neuen Papiers
+       Menge, Einstand, tradeID, Kaufdatum bleiben; Abweichung zur IBKR-Menge → Warnung
+     offene Tranchen mit underlyingSymbol = altes Kürzel (Optionen) → neues Kürzel
+     InventoryTracker.rename_symbol(): Kampagne läuft unter dem neuen Kürzel weiter
+       (trading_campaigns.symbol), der Name bleibt („Stock: OMEX (…)“ zeigt die Herkunft);
+       läuft unter dem neuen Kürzel schon eine Kampagne, wird nicht zusammengelegt (Warnung)
+     kein Ledger-Eintrag: weder Bestand noch Cash ändern sich
+```
+
+**Optionen nach Split oder Umbenennung:** IBKR führt angepasste Optionen unter einem eigenen
+Basiswert (`OMEX1`). Die Kampagne wird deshalb bei Optionen über `_campaign_row()` bestimmt:
+Gibt es eine offene Tranche mit derselben `conid`, zählt deren `underlyingSymbol` — sonst entstünde
+für dieselbe Position eine neue Kampagne.
+
+**Vor dem Fix vom 2026-12-21** lief `IC` als normaler Trade: Verkauf der alten Tranche zum Preis
+0 (realisierter Verlust in Höhe des Einstands), neue Tranche ohne `tradeID` mit Einstand 0 in
+einer neuen Kampagne. Der nächste Verkauf aus dieser Tranche brach mit
+`ValidationError: Missing required field: tradeID` ab.
+
+**Übernahme gegen Bargeld (`TC`)** läuft als normaler Schließ-Trade: eine Zeile mit negativer
+Menge, Preis 0, `proceeds` = Abfindung. Gewinn/Verlust in `trades_close` stimmt (berechnet aus
+`proceeds`), aber `netCashClose` und das `netcash` im Ledger sind 0 (IBKR liefert hier kein
+`netCash`), und die Ledger-Action heißt `STK_BUY_CLOSE` statt `STK_SELL_CLOSE` (die Zeile hat
+kein `buySell`). Echte Daten: CBZ (03.11.2026, 55 $ je Aktie) und DV (01.12.2026, 13,60 $), PAPER.
+
+**Alle übrigen Typen** (Spin-off, Dividende in Aktien, Delisting, …) und Kapitalmaßnahmen ohne
+Typ halten die Verarbeitung des Environments an (`find_unknown_corporate_actions()`, Exit-Code 1,
+Meldung mit Symbol, Datum, Typ und `actionID`). Als normaler Trade verbucht würden sie Positionen
+und Gewinn/Verlust verfälschen. Abhilfe: Verarbeitung für den Typ ergänzen.
 
 ### 6.3 Kampagnen-Lebenszyklus: `inventory_tracker.py`
 
@@ -1550,7 +1613,7 @@ TradingJournal-Weaver/
 │   │   └── db_access.py         ← DBAccess (SQL) + TradeRepository (Domain-Queries)
 │   └── utils/
 │       ├── div_utils.py         ← to_decimal(), compute_checksum(), calculate_hold_metrics()
-│       ├── corporate_utils.py   ← SPLIT_TYPES (RS, SS, FS)
+│       ├── corporate_utils.py   ← Typen der Kapitalmaßnahmen (Split, IC, TC, bekannte Typen)
 │       └── path_utils.py        ← get_project_root()
 ├── tools/
 │   └── maintenance/

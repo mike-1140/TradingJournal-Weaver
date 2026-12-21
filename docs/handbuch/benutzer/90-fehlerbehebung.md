@@ -104,6 +104,22 @@ Steht dort nicht `1.1.1.1, 8.8.8.8`, die Einstellung erneut setzen. Erscheint in
 WLAN (Hotel, Bahn) die Anmeldeseite nicht, die Einstellung kurz zurücksetzen, anmelden und danach
 wieder setzen.
 
+**Web-API: Fehler 1012 („Token has expired“)**
+
+Im Protokoll steht für jede betroffene Query z. B.:
+
+```
+Query 1234567: Fehler nach 0.2s gesamt — SendRequest fehlgeschlagen [1012]: Token has expired. (dauerhafter Fehler, keine Wiederholung — …)
+```
+
+Der Prüfcode (Token) ist abgelaufen — das passiert nach rund einem Jahr. Abhilfe: bei IBKR einen
+neuen Prüfcode erzeugen und in `TradingJournal-Weaver/.env` bei `IBKR_FLEX_QUERIES` den alten
+ersetzen (Kapitel [IBKR einrichten](20-ibkr-einrichten.md), Abschnitt 5). Danach klappt der
+nächste Abruf wieder; Daten, die in der Zwischenzeit fehlten, holt er nach, soweit der Zeitraum der
+Query zurückreicht (per Mail kommen sie ohnehin weiter, wenn der Mail-Abruf eingerichtet ist). Den Abruf vorher nicht mehrmals neu starten:
+Jede fehlgeschlagene Anfrage zählt für die Sperre 1025 (nächster Punkt). Das neue Ablaufdatum
+gleich im Kalender notieren.
+
 **Web-API: Fehler 1025 („Too many failed attempts“)**
 
 IBKR sperrt den Abruf vorübergehend, wenn kurz hintereinander zu viele fehlgeschlagene

@@ -320,6 +320,33 @@ class InventoryTracker:
         }
         return self.db_conn.insert_and_get_id(sql, param_dict)
 
+    def rename_symbol(self, old_symbol, new_symbol):
+        """
+        Umbenennung des Basiswerts (CorporateAction IC): die laufende Kampagne läuft unter dem
+        neuen Kürzel weiter. Der Kampagnenname bleibt (zeigt die Herkunft), nur die Spalte
+        symbol wird umgestellt, damit Folge-Trades mit dem neuen Kürzel sie finden.
+        Rückgabe: campaign_id oder None, wenn für das alte Kürzel keine Kampagne läuft.
+        """
+        h = self.holdings.get(old_symbol)
+        if not h or h.get('campaign_id') is None:
+            return None
+        existing = self.holdings.get(new_symbol)
+        if existing and existing.get('campaign_id') is not None:
+            # Unter dem neuen Kürzel läuft bereits eine Kampagne — nicht stillschweigend zusammenlegen
+            self.db_logger.warning(
+                f"Umbenennung {old_symbol} → {new_symbol}: unter {new_symbol} läuft bereits Kampagne "
+                f"{existing['campaign_id']} — Kampagne {h['campaign_id']} bleibt unter {old_symbol}"
+            )
+            return None
+        self.holdings[new_symbol] = self.holdings.pop(old_symbol)
+        full_table_name = self._prefixed(TABLE_TRADING_CAMPAIGNS)
+        self.db_conn.execute_write(
+            f"UPDATE {full_table_name} SET symbol = :symbol WHERE id = :id",
+            {"symbol": new_symbol, "id": h['campaign_id']}
+        )
+        self.db_logger.info(f"Umbenennung {old_symbol} → {new_symbol}: Kampagne {h['campaign_id']} läuft weiter")
+        return h['campaign_id']
+
     def _update_campaign_status_in_db(self, campaign_id, status, closed_at=None):
         full_table_name = self._prefixed(TABLE_TRADING_CAMPAIGNS)
         sql = f"UPDATE {full_table_name} SET status = :status, closed_at = :closed_at WHERE id = :id"

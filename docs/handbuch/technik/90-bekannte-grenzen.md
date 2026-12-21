@@ -21,12 +21,15 @@ Wird eine Grenze behoben, verschwindet sie aus diesem Kapitel.
 
 ### 1.1 Import und Verarbeitung
 
-#### Andere Kapitalmaßnahmen werden nicht eigens behandelt
+#### Nur einige Kapitalmaßnahmen werden verarbeitet
 
-Nur Splits (`RS`, `FS`, `SS`) haben eine eigene Logik. Fusionen, Spin-offs, Symbolwechsel usw.
-würden wie normale Trades zum Preis 0 verarbeitet und Positionen sowie Gewinn/Verlust verfälschen.
-*Schon vorgekommen:* nein. *Details:* [Architektur und Import-Pipeline](10-architektur-und-pipeline.md),
-§ 6.2 „Fall SPLIT“.
+Eigene Logik haben Splits (`RS`, `FS`, `SS`) und Umbenennungen mit neuer ISIN (`IC`).
+Übernahmen gegen Bargeld (`TC`) laufen als normaler Verkauf: Gewinn/Verlust stimmt, der
+Geldbetrag fehlt aber im Kampagnen-Ledger. Alle anderen Typen (Spin-off, Delisting, …) halten die
+Verarbeitung des Environments mit einer Meldung an, statt still falsch zu buchen.
+*Schon vorgekommen:* Umbenennung einmal, Übernahme gegen Bargeld zweimal, andere Typen nie.
+*Details:* [Architektur und Import-Pipeline](10-architektur-und-pipeline.md), § 6.2
+„Fall UMBENENNUNG“.
 
 #### Kein Forex-Trading
 
@@ -58,8 +61,9 @@ Der Split wird erkannt, offene Options-Positionen bleiben aber unter dem alten K
 Ein späterer Verfall oder Rückkauf unter dem neuen Kontrakt eröffnet dann eine falsche
 Gegenposition. Kapitalmaßnahmen mit mehr als zwei Zeilen (mehrere Strikes) passen außerdem nicht
 ins Paar-Schema der Split-Verarbeitung.
-*Schon vorgekommen:* einmal, bei einem Forward Split mit offenem Spread; zu Reverse Splits mit
-offener Option fehlen noch Daten. *Details:* [Architektur und
+*Schon vorgekommen:* einmal, bei einem Forward Split mit offenem Spread. Beim Reverse Split mit
+offenem Spread tritt das Problem nicht auf (IBKR liefert dort keine Options-Zeilen, einmal
+geprüft). *Details:* [Architektur und
 Import-Pipeline](10-architektur-und-pipeline.md), § 6.2 „Fall SPLIT“.
 
 ### 1.4 Spread-Erkennung
@@ -106,8 +110,8 @@ Abschnitt 8, und [Alltag mit dem TradingJournal](../benutzer/70-alltag.md), Absc
 ## 2. Ungetestet — Beispiele gesucht
 
 Für einige Fälle gibt es im Code eine Behandlung oder eine naheliegende Erwartung, aber keine
-echten Daten, an denen sie geprüft wurde — etwa ein Aktiensplit während einer offenen Option,
-Forward Splits, Teil- und vorzeitige Zuteilungen, die Ausübung eigener Optionen, Fusionen und
+echten Daten, an denen sie geprüft wurde — etwa ein Forward Split während einer offenen Option,
+Forward Splits bei Aktien, Teil- und vorzeitige Zuteilungen, die Ausübung gekaufter Calls,
 Spin-offs, Futures oder ein Konto mit anderer Basiswährung als EUR.
 
 Die vollständige Liste mit dem, was jeweils schon bekannt ist, konkreten Fragen und den

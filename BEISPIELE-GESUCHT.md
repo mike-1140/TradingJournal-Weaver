@@ -32,13 +32,13 @@ Vorlage [„Beispiel für ungetesteten Fall“](https://github.com/mike-1140/Tra
 | 2 | Forward Split und `SS`-Split bei Aktien | nur Reverse Splits | mittel |
 | 3 | Teil-Zuteilung (z. B. 2 von 5 verkauften Puts) | nie | niedrig — Code angepasst, Bestätigung mit echten Daten fehlt |
 | 4 | Vorzeitige Zuteilung des verkauften Beins eines Spreads | bei einer einzelnen Option ja, bei einem Spread nie | mittel |
-| 5 | Ausübung eigener Optionen mit Aktienlieferung | nie | mittel |
-| 6 | Fusion, Spin-off, Symbolwechsel, Delisting | nie | **hoch** — verfälscht Positionen |
+| 5 | Ausübung eigener Optionen mit Aktienlieferung | bei Puts im Spread ja, bei Calls nie | mittel |
+| 6 | Spin-off, Delisting und andere Kapitalmaßnahmen | Symbolwechsel und Übernahme gegen Bargeld ja, Rest nie | mittel — hält die Verarbeitung an |
 | 7 | Rolls und schließende Combo-Orders: Feld `openCloseIndicator` | ja, aber Feld ungeprüft | mittel |
 | 8 | Futures und Optionen auf Futures | nie | niedrig |
 | 9 | Konto mit anderer Basiswährung als EUR | nie | niedrig |
 | 10 | Schritt `enrich` ohne Marktdaten-Abo | nie, mein Konto hat ein Abo | mittel — betrifft nur Delta und IV-Rang |
-| 11 | Reverse Split mit offener Option | nie | **hoch** — verfälscht Positionen |
+| 11 | Reverse Split mit offener Option | einmal, mit offenem Spread | niedrig — Bestätigung mit weiteren Daten |
 
 ---
 
@@ -179,8 +179,10 @@ Ausübungspreis verkauft, der zweite Call blieb als eigene Position offen.
 ## 5. Ausübung eigener Optionen mit Aktienlieferung
 
 **Worum es geht:** Wer eine **gekaufte** Option selbst ausübt (Exercise), bekommt bzw. liefert
-Aktien. Wie das Journal diese Aktien einbucht, ist nur aus dem Code abgeleitet; die Verknüpfung
-zwischen Option und Aktien-Trade fehlt dabei heute (siehe [Roadmap](ROADMAP.md)).
+Aktien. Geprüft ist bisher nur die Ausübung des gekauften Puts in einem Put-Spread, bei der
+gleichzeitig der verkaufte Put zugeteilt wurde: Option und Aktien-Trade kommen als `BookTrade` mit
+`notes="Ex"`. Die Verknüpfung zwischen ausgeübter Option und Aktien-Trade fehlt dabei heute
+(siehe [Roadmap](ROADMAP.md)). Für gekaufte Calls und einzeln ausgeübte Optionen fehlen Daten.
 
 **Fragen:**
 
@@ -192,17 +194,26 @@ zwischen Option und Aktien-Trade fehlt dabei heute (siehe [Roadmap](ROADMAP.md))
 
 ---
 
-## 6. Fusion, Spin-off, Symbolwechsel, Delisting
+## 6. Spin-off, Delisting und andere Kapitalmaßnahmen
 
-**Worum es geht:** Außer Splits behandelt das Journal keine Kapitalmaßnahmen eigens. Eine Fusion,
-ein Spin-off oder ein Symbolwechsel würde heute wie ein normaler Trade zum Preis 0 verarbeitet —
-Positionen und Ergebnis wären danach falsch.
+**Worum es geht:** Eigens behandelt werden Splits, Umbenennungen mit neuer ISIN (Typ `IC`) und
+Übernahmen gegen Bargeld (Typ `TC`). Jeder andere Typ hält die Verarbeitung an, damit nichts
+falsch gebucht wird — bis die Behandlung ergänzt ist, bleiben die Daten dann liegen.
+
+**Bisher gesehen:**
+
+```xml
+<!-- Umbenennung: Paar mit gleicher actionID, gleiche Stückzahl, neue conid -->
+<CorporateAction type="IC" actionID="180708511" assetCategory="STK" symbol="AOMC" quantity="16" ... />
+<CorporateAction type="IC" actionID="180708511" assetCategory="STK" symbol="OMEX" quantity="-16" ... />
+<!-- Übernahme gegen Bargeld: eine Zeile, proceeds = Abfindung -->
+<CorporateAction type="TC" actionID="177825328" assetCategory="STK" symbol="CBZ" quantity="-182" proceeds="10010" ... />
+```
 
 **Fragen:**
 
-1. Welcher **Typ** (`type`) steht in der XML für Fusion, Spin-off, Symbolwechsel,
-   Barabfindung und Delisting?
-2. Kommen die Zeilen ebenfalls als Paar (alt raus, neu rein) mit derselben `actionID`?
+1. Welcher **Typ** (`type`) steht in der XML für Spin-off, Fusion gegen Aktien und Delisting?
+2. Kommen die Zeilen als Paar (alt raus, neu rein) mit derselben `actionID`?
 3. Bei einem **Spin-off**: Wie wird der Einstandspreis zwischen alter und neuer Aktie aufgeteilt —
    steht das in der XML?
 4. Was passiert mit **Optionen** auf die betroffene Aktie?
@@ -276,15 +287,20 @@ Spalte `error` der Tabelle `trade_greeks`, dazu kurz, welche Abos das Konto hat.
 
 ## 11. Reverse Split mit offener Option
 
-**Worum es geht:** Für Reverse Splits (Zusammenlegung) ist nur der Fall **ohne** offene Option
-geprüft (Beispiel unter Nr. 2), für offene Optionen gibt es bisher nur den Forward Split unter
-Nr. 1. Bei einer Zusammenlegung ändert sich der Kontrakt anders: Meist bleibt die Anzahl gleich und
-die Option liefert weniger Aktien, oft unter einem Sondersymbol.
+**Worum es geht:** Bei einer Zusammenlegung ändert sich der Kontrakt anders als beim Forward
+Split: Die Anzahl bleibt gleich, die Option liefert weniger Aktien, unter einem Sondersymbol.
+
+**Bisher gesehen** (Reverse Split 1:25, Put-Spread offen bis zum Verfall): IBKR bucht für die
+Optionen **keine** Kapitalmaßnahme. Der Kontrakt behält seine `conid` und seinen Strike, heißt
+danach aber `XYZ1 …` und liefert 4 statt 100 Aktien. Zuteilung und Ausübung kamen als 4 Aktien zum
+Preis Strike × 100 / 4. Das Journal hat das richtig verbucht. Ein zweites Beispiel, etwa mit
+einem Call oder einem anderen Verhältnis, würde das bestätigen.
 
 **Fragen:**
 
-1. Welche Zeilen liefert IBKR im Abschnitt *Kapitalmaßnahmen* für die offene Option?
-2. Wie heißt der angepasste Kontrakt, und wie viele Aktien liefert er?
+1. Liefert IBKR auch bei dir keine Zeilen im Abschnitt *Kapitalmaßnahmen* für die offene Option?
+2. Wie heißt der angepasste Kontrakt, und wie viele Aktien liefert er — auch bei krummen
+   Verhältnissen (Bruchteile, Barausgleich für Reste)?
 3. Unter welchem Symbol und mit welcher Menge kommt später der Verfall, die Zuteilung oder der
    Rückkauf?
 

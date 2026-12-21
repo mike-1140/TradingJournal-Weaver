@@ -12,6 +12,8 @@ from src.db.db_access import DBAccess, TradeRepository
 from src.logger_setup import setup_logging, print_log
 from src.parsers.inventory_tracker import InventoryTracker
 from src.trade_schemas import OpenTradeSchema, ClosedTradeSchema
+from src.utils.corporate_utils import (KNOWN_CORPORATE_ACTION_TYPES, SYMBOL_CHANGE_TYPES,
+                                       corporate_action_type, is_corporate_action)
 from src.utils.div_utils import to_decimal
 from src.utils.path_utils import get_project_root
 from src.trade_enums import AssetCategory, BuySell, CampaignStatus, LedgerAction, TradeStatus
@@ -153,6 +155,97 @@ def find_out_of_order_trades(df_raw, last_processed_dt):
     return earlier[~is_option_event], earlier[is_option_event]
 
 
+def find_unknown_corporate_actions(df_raw):
+    """
+    Unverarbeitete CorporateAction-Zeilen, deren Typ die Verarbeitung nicht kennt (oder deren Typ
+    fehlt, z. B. vor 2026-12-21 importiert). Sie würden sonst als normaler Kauf/Verkauf zum Preis 0
+    gebucht — so ist die Umbenennung OMEX → AOMC zunächst falsch verbucht worden.
+    """
+    if df_raw.empty or 'actionID' not in df_raw.columns:
+        return df_raw.iloc[0:0]
+
+    def unknown(row):
+        if not is_corporate_action(row.get('actionID')):
+            return False
+        return corporate_action_type(row) not in KNOWN_CORPORATE_ACTION_TYPES
+
+    return df_raw[df_raw.apply(unknown, axis=1)]
+
+
+def _handle_symbol_change(trade: Dict[str, Any], buffer: Dict, repo, table_trades_raw: str):
+    """
+    Sammelt die zwei Rohzeilen einer Umbenennung (gleiche actionID: altes Kürzel mit negativer,
+    neues mit positiver Menge). Beide werden erst als verarbeitet markiert, wenn das Paar
+    vollständig ist — fehlt ein Teil, bleibt die Zeile für den nächsten Lauf liegen.
+    Rückgabe: (alt, neu) sobald beide Teile da sind, sonst None.
+    """
+    aid = str(trade["actionID"])
+    buffer[aid].append(trade)
+    if len(buffer[aid]) < 2:
+        return None
+    s1, s2 = buffer.pop(aid)
+    old_leg = s1 if s1["quantity"] < 0 else s2
+    new_leg = s2 if old_leg is s1 else s1
+    repo.mark_trade_processed(table_trades_raw, old_leg["id"])
+    repo.mark_trade_processed(table_trades_raw, new_leg["id"])
+    return old_leg, new_leg
+
+
+def process_symbol_change(repo, tracker, old_leg: Dict[str, Any], new_leg: Dict[str, Any]):
+    """
+    Umbenennung (CorporateAction IC, neue ISIN/neues Kürzel): Bestand, Einstand, tradeID und
+    Kaufdatum bleiben. Die offenen Tranchen bekommen nur Kürzel und conid des neuen Papiers,
+    offene Optionen auf das alte Kürzel den neuen Basiswert, die Kampagne läuft weiter.
+    Kein Ledger-Eintrag: weder Bestand noch Cash ändern sich.
+    Rückgabe: campaign_id der weiterlaufenden Kampagne (oder None).
+    """
+    old_symbol, new_symbol = old_leg["symbol"], new_leg["symbol"]
+    asset = old_leg.get("assetCategory")
+    tranches = repo.get_open_trades(asset, old_symbol, conid=old_leg.get("conid"))
+
+    moved = sum((to_decimal(t["quantity"]) for t in tranches), Decimal('0'))
+    expected = abs(to_decimal(old_leg["quantity"]))
+    if moved != expected:
+        logger.warning(f"Umbenennung {old_symbol} → {new_symbol}: offener Bestand {moved}, "
+                       f"IBKR meldet {expected} — bitte prüfen")
+
+    for tr in tranches:
+        repo.update_open_trade({
+            "id": tr["id"],
+            "symbol": new_symbol,
+            "underlyingSymbol": new_leg.get("underlyingSymbol") or new_symbol,
+            "conid": new_leg.get("conid"),
+        })
+    repo.rename_open_underlying(old_symbol, new_symbol)
+
+    campaign_id = tracker.rename_symbol(old_symbol, new_symbol)
+    print_log(logger, f"Umbenennung {old_symbol} → {new_symbol}: {len(tranches)} Tranche(n), "
+                      f"Bestand {moved} übernommen", True)
+    return campaign_id
+
+
+def _campaign_row(row: Dict[str, Any], repo) -> Dict[str, Any]:
+    """
+    Zeile, nach der die Kampagne bestimmt wird. Bei Optionen zählt der Basiswert der schon
+    offenen Tranche desselben Kontrakts (gleiche conid): IBKR benennt angepasste Optionen nach
+    Split/Umbenennung um (z. B. Basiswert OMEX1 statt AOMC) — ohne diesen Abgleich entstünde
+    für dieselbe Position eine neue Kampagne.
+    """
+    if row.get('assetCategory') != AssetCategory.OPTION:
+        return row
+    tranches = repo.get_open_trades_by_conid(AssetCategory.OPTION, row.get('conid'))
+    if not tranches:
+        return row
+    known = tranches[0].get('underlyingSymbol') or tranches[0].get('symbol')
+    if not known or known == row.get('underlyingSymbol'):
+        return row
+    logger.info(f"Option {row.get('symbol')}: Basiswert {row.get('underlyingSymbol')} → Kampagne "
+                f"über offene Tranche (conid {row.get('conid')}) unter {known}")
+    adjusted = dict(row)
+    adjusted['underlyingSymbol'] = known
+    return adjusted
+
+
 def process_trades(environment: str, table_pref: str, table_trades_raw, ignore_order: bool = False) -> bool:
     """
     Verarbeitet Trades aus der RAW-Tabelle und aktualisiert Open/Closed Trades
@@ -217,6 +310,20 @@ def process_trades(environment: str, table_pref: str, table_trades_raw, ignore_o
                          f"python -m src.process_ibkr_trades {environment} {table_pref} {IGNORE_ORDER_FLAG}")
             return False
 
+    # ===== CORPORATE ACTIONS PRÜFEN =====
+    unknown_ca = find_unknown_corporate_actions(df_raw)
+    if not unknown_ca.empty:
+        details = ", ".join(
+            f"{r['symbol']} ({r['dateTime']}, Typ {corporate_action_type(r) or 'fehlt'}, actionID {r['actionID']})"
+            for _, r in unknown_ca.iterrows()
+        )
+        logger.error(f"{env_up}: {len(unknown_ca)} CorporateAction-Zeile(n) mit unbekanntem Typ: {details}. "
+                     f"Bekannt sind: {', '.join(sorted(KNOWN_CORPORATE_ACTION_TYPES))}. Als normaler Trade "
+                     f"verbucht entstünden falsche Positionen (Kauf/Verkauf zum Preis 0).")
+        logger.error(f"{env_up} wird NICHT verarbeitet. Die Verarbeitung für diesen Typ muss erst "
+                     f"ergänzt werden (process_ibkr_trades.py, corporate_utils.py).")
+        return False
+
     first_trade_date = df_raw.iloc[0]['dateTime']
     tracker = InventoryTracker(logger, db, table_pref,
                                env_up, reference_date=first_trade_date)
@@ -226,6 +333,7 @@ def process_trades(environment: str, table_pref: str, table_trades_raw, ignore_o
 
     # ===== SPLIT-HANDLING VORBEREITUNG =====
     split_buffer = defaultdict(list)
+    symbol_change_buffer = defaultdict(list)
 
     # ===== HAUPTSCHLEIFE =====
     progress = ProgressLine(logger)
@@ -274,6 +382,15 @@ def process_trades(environment: str, table_pref: str, table_trades_raw, ignore_o
                     tracker.recheck_flat_status(h['campaign_id'], split_symbol, trade.get('dateTime'))
             continue  # Split vollständig verarbeitet oder wartet auf zweiten Teil
 
+        # ===== SCHRITT 4b: UMBENENNUNG (IC) =====
+        # Neue ISIN/neues Kürzel: offene Tranchen umbuchen statt Verkauf + Neukauf zum Preis 0
+        if corporate_action_type(trade) in SYMBOL_CHANGE_TYPES:
+            with db.transaction():
+                pair = _handle_symbol_change(trade, symbol_change_buffer, repo, table_trades_raw)
+                if pair:
+                    process_symbol_change(repo, tracker, *pair)
+            continue
+
         # Jeder Raw-Trade wird atomar verarbeitet: alle DB-Operationen (Kampagne,
         # Ledger, Open/Close, processed-Flag) werden gemeinsam committed oder
         # bei Exception komplett zurückgerollt.
@@ -281,18 +398,25 @@ def process_trades(environment: str, table_pref: str, table_trades_raw, ignore_o
             # CASH-Trades gehören zu keiner Kampagne — keinen Inventory-Tracker aufrufen
             if trade.get('assetCategory') == AssetCategory.CASH:
                 campaign_id = None
+                campaign_row = row.to_dict()
             else:
-                campaign_id = tracker.process_row_and_get_campaign(row)
+                campaign_row = _campaign_row(row.to_dict(), repo)
+                campaign_id = tracker.process_row_and_get_campaign(campaign_row)
 
             # ===== SCHRITT 5: TRADE VERARBEITUNG =====
             process_raw_trade(logger, trade, repo, tracker, campaign_id)
 
             # Flat-Check nach Verarbeitung (trades_open als Wahrheitsquelle — Fix A)
             if campaign_id:
-                recheck_symbol = row.get('underlyingSymbol') or row.get('symbol')
+                recheck_symbol = campaign_row.get('underlyingSymbol') or campaign_row.get('symbol')
                 tracker.recheck_flat_status(campaign_id, recheck_symbol, row.get('dateTime'))
 
     progress.done(f"{total} Trades verarbeitet  [{env_up}]")
+
+    for aid, legs in symbol_change_buffer.items():
+        # Teil fehlt (z. B. im nächsten Bericht) — Zeile bleibt unverarbeitet für den nächsten Lauf
+        logger.warning(f"Umbenennung actionID {aid} ({legs[0].get('symbol')}): zweiter Teil fehlt — "
+                       f"bleibt unverarbeitet bis zum nächsten Lauf")
 
     # Letztes Trade-Datum für Kampagnen-Cleanup verwenden (nicht das aktuelle Systemdatum)
     tracker.finalize(last_trade_date or datetime.now())

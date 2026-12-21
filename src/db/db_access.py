@@ -355,6 +355,32 @@ class TradeRepository:
                 )
         return results
 
+    def get_open_trades_by_conid(self, asset_category: str, conid) -> List[Dict]:
+        """Offene Tranchen eines Kontrakts (conid bleibt bei Umbenennung/Anpassung gleich)."""
+        if not conid:
+            return []
+        full_table = self._prefixed(TABLE_TRADES_OPEN)
+        sql = f"""
+            SELECT *
+            FROM {full_table}
+            WHERE assetCategory = :assetCategory
+              AND conid = :conid
+              AND processed = 0
+              ORDER BY dateTime ASC;
+        """
+        return self.db.fetch_all(sql, {"assetCategory": asset_category, "conid": str(conid)})
+
+    def rename_open_underlying(self, old_symbol: str, new_symbol: str) -> int:
+        """Offene Tranchen (v. a. Optionen) eines umbenannten Basiswerts auf das neue Kürzel umstellen."""
+        full_table = self._prefixed(TABLE_TRADES_OPEN)
+        sql = f"""
+            UPDATE {full_table}
+            SET underlyingSymbol = :new_symbol
+            WHERE underlyingSymbol = :old_symbol
+              AND processed = 0
+        """
+        return self.db.execute_write(sql, {"old_symbol": old_symbol, "new_symbol": new_symbol})
+
     def get_active_campaign_id_by_symbol(self, symbol: str) -> Optional[int]:
         """Sucht die aktive oder ausstehende Kampagne für ein Symbol in der DB."""
         full_table = self._prefixed(TABLE_TRADING_CAMPAIGNS)

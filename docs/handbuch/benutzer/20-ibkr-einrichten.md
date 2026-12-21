@@ -232,8 +232,9 @@ IBKR_FLEX_QUERIES=Prüfcode:Query-ID
 Mehrere Konten bzw. Queries werden durch Kommas getrennt (`Prüfcode1:QueryID1,Prüfcode2:QueryID2`).
 
 > [!WARNING]
-> Der Prüfcode **läuft nach rund einem Jahr ab**. Danach scheitert der Web-API-Abruf, bis ein
-> neuer Prüfcode erzeugt und in der `.env` eingetragen ist — das Ablaufdatum am besten im
+> Der Prüfcode **läuft nach rund einem Jahr ab**. Danach scheitert der Web-API-Abruf mit Fehler
+> 1012 („Token has expired“, siehe [Fehlerbehebung und häufige Fragen](90-fehlerbehebung.md)),
+> bis ein neuer Prüfcode erzeugt und in der `.env` eingetragen ist — das Ablaufdatum am besten im
 > Kalender notieren. *Neuen Prüfcode generieren* nur dann klicken, wenn der alte abgelaufen
 > oder kompromittiert ist. Außerdem: Viele fehlgeschlagene Abrufe kurz hintereinander können zu
 > einer vorübergehenden Sperre durch IBKR führen.
