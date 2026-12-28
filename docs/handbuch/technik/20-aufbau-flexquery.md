@@ -102,7 +102,7 @@ gemeinsame `linkID` (siehe [Architektur und Import-Pipeline](10-architektur-und-
 ### `CorporateAction` (`extract_corporateaction_for_db`)
 
 `type` (z. B. `RS` = Reverse Split, `FS`/`SS` = Split, `IC` = neue ISIN/neues Kürzel,
-`TC` = Übernahme gegen Bargeld), `actionID`, `reportDate`, `description`,
+`TC` = Übernahme gegen Bargeld und/oder Aktien), `actionID`, `reportDate`, `description`,
 `symbol`, `conid`, `isin`, `assetCategory`, `subCategory`, `quantity`, `proceeds`, `currency`,
 `fxRateToBase`, `multiplier`, `underlyingConid`, `underlyingSymbol`.
 

@@ -12,7 +12,7 @@ from src.db.db_access import DBAccess, TradeRepository
 from src.logger_setup import setup_logging, print_log
 from src.parsers.inventory_tracker import InventoryTracker
 from src.trade_schemas import OpenTradeSchema, ClosedTradeSchema
-from src.utils.corporate_utils import (KNOWN_CORPORATE_ACTION_TYPES, SYMBOL_CHANGE_TYPES,
+from src.utils.corporate_utils import (CASH_MERGER_TYPES, KNOWN_CORPORATE_ACTION_TYPES, SYMBOL_CHANGE_TYPES,
                                        corporate_action_type, is_corporate_action)
 from src.utils.div_utils import to_decimal
 from src.utils.path_utils import get_project_root
@@ -172,6 +172,101 @@ def find_unknown_corporate_actions(df_raw):
     return df_raw[df_raw.apply(unknown, axis=1)]
 
 
+def classify_mergers(df_raw):
+    """
+    Übernahmen (TC) je actionID einordnen:
+      - nur Zeilen mit negativer Menge          → Bargeld-Übernahme, normaler Schließ-Trade
+      - genau eine negative + eine positive (STK) → Übernahme gegen Aktien (+ Barausgleich)
+      - alles andere (mehrere neue Papiere, nur positive Zeile, Optionen) → nicht unterstützt
+    Rückgabe: (actionIDs der Aktien-Übernahmen, Liste der Problembeschreibungen)
+    """
+    groups = defaultdict(list)
+    if not df_raw.empty and 'actionID' in df_raw.columns:
+        for _, row in df_raw.iterrows():
+            if corporate_action_type(row) in CASH_MERGER_TYPES:
+                groups[str(row['actionID'])].append(row)
+    stock_mergers, problems = set(), []
+    for aid, rows in groups.items():
+        neg = [r for r in rows if to_decimal(r['quantity']) < 0]
+        pos = [r for r in rows if to_decimal(r['quantity']) > 0]
+        if not pos and neg:
+            continue
+        if len(neg) == 1 and len(pos) == 1 and all(r['assetCategory'] == AssetCategory.STOCK for r in rows):
+            stock_mergers.add(aid)
+            continue
+        problems.append(f"actionID {aid} ({', '.join(f'{r['symbol']} {r['quantity']}' for r in rows)})")
+    return stock_mergers, problems
+
+
+def process_stock_merger(repo, tracker, old_leg: Dict[str, Any], new_leg: Dict[str, Any]):
+    """
+    Übernahme gegen Aktien (TC mit neuer Aktie, z. B. 134 CHMI → 41,0442 MITT + 0,93 $ je Aktie):
+    wie IBKR kein Gewinn/Verlust zum Zeitpunkt der Übernahme. Die offenen Tranchen werden auf das
+    neue Papier umgebucht: Menge × Umtauschverhältnis, Einstand minus anteiligem Barausgleich,
+    Kaufdatum und tradeID bleiben. Der Barausgleich steht als Geldeingang (ohne P&L) im Ledger
+    (STOCK_MERGER), die Kampagne läuft unter dem neuen Kürzel weiter.
+    Passt der offene Bestand nicht zur IBKR-Menge oder ist er short, bricht die Verarbeitung ab
+    (Transaktion wird zurückgerollt), statt zu raten.
+    """
+    old_symbol, new_symbol = old_leg["symbol"], new_leg["symbol"]
+    tranches = repo.get_open_trades(AssetCategory.STOCK, old_symbol, conid=old_leg.get("conid"))
+    total = sum((to_decimal(t["quantity"]) for t in tranches), Decimal('0'))
+    expected = abs(to_decimal(old_leg["quantity"]))
+    if total != expected or any(to_decimal(t["quantity"]) <= 0 for t in tranches):
+        raise ValueError(f"Übernahme {old_symbol} → {new_symbol} (actionID {old_leg['actionID']}): offener "
+                         f"Bestand {total}, IBKR meldet {expected} — wird nicht verbucht, bitte prüfen")
+
+    new_total = to_decimal(new_leg["quantity"])
+    ratio = new_total / expected
+    cash = to_decimal(old_leg.get("proceeds"))
+    for tr in tranches:
+        qty = to_decimal(tr["quantity"])
+        cash_part = cash * qty / total
+        new_qty = qty * ratio
+        proceeds = to_decimal(tr["proceeds"]) + cash_part
+        repo.update_open_trade({
+            "id": tr["id"],
+            "symbol": new_symbol,
+            "underlyingSymbol": new_leg.get("underlyingSymbol") or new_symbol,
+            "conid": new_leg.get("conid"),
+            "quantity": new_qty,
+            "netCash": to_decimal(tr["netCash"]) + cash_part,
+            "proceeds": proceeds,
+            "tradePrice": abs(proceeds) / new_qty,
+        })
+    repo.rename_open_underlying(old_symbol, new_symbol)
+
+    campaign_id = tracker.rename_symbol(old_symbol, new_symbol)
+    h = tracker.holdings.get(new_symbol) if campaign_id else None
+    if h is not None:
+        h['shares'] = to_decimal(h.get('shares')) * ratio
+    if campaign_id is None:
+        logger.warning(f"Übernahme {old_symbol} → {new_symbol}: keine laufende Kampagne — kein Ledger-Eintrag")
+    else:
+        tracker.link_to_campaign_new(
+            assetCategory=AssetCategory.STOCK,
+            campaign_id=campaign_id,
+            source_table="TRADES_OPEN",
+            source_id=tranches[0]["id"],
+            netcash=cash,
+            proceeds=cash,
+            commission=Decimal('0'),
+            pnl=Decimal('0'),
+            quantity=new_total - total,
+            action=LedgerAction.STOCK_MERGER,
+            dateTime=new_leg.get("dateTime"),
+            conid=new_leg.get("conid"),
+            currency=old_leg.get("currency", "USD"),
+            fxRateToBase=old_leg.get("fxRateToBase", 1),
+            symbol=new_symbol,
+            trade_price=Decimal('0'),
+            multiplier=Decimal('1'),
+        )
+    print_log(logger, f"Übernahme {old_symbol} → {new_symbol}: {len(tranches)} Tranche(n), {total} → "
+                      f"{new_total} Aktien, Barausgleich {cash}", True)
+    return campaign_id
+
+
 def _handle_symbol_change(trade: Dict[str, Any], buffer: Dict, repo, table_trades_raw: str):
     """
     Sammelt die zwei Rohzeilen einer Umbenennung (gleiche actionID: altes Kürzel mit negativer,
@@ -324,6 +419,13 @@ def process_trades(environment: str, table_pref: str, table_trades_raw, ignore_o
                      f"ergänzt werden (process_ibkr_trades.py, corporate_utils.py).")
         return False
 
+    stock_mergers, merger_problems = classify_mergers(df_raw)
+    if merger_problems:
+        logger.error(f"{env_up}: Übernahme(n) in nicht unterstützter Form: {'; '.join(merger_problems)}. "
+                     f"Unterstützt: nur Bargeld oder genau ein neues Papier (Aktie) je actionID.")
+        logger.error(f"{env_up} wird NICHT verarbeitet.")
+        return False
+
     first_trade_date = df_raw.iloc[0]['dateTime']
     tracker = InventoryTracker(logger, db, table_pref,
                                env_up, reference_date=first_trade_date)
@@ -334,6 +436,7 @@ def process_trades(environment: str, table_pref: str, table_trades_raw, ignore_o
     # ===== SPLIT-HANDLING VORBEREITUNG =====
     split_buffer = defaultdict(list)
     symbol_change_buffer = defaultdict(list)
+    merger_buffer = defaultdict(list)
 
     # ===== HAUPTSCHLEIFE =====
     progress = ProgressLine(logger)
@@ -391,6 +494,14 @@ def process_trades(environment: str, table_pref: str, table_trades_raw, ignore_o
                     process_symbol_change(repo, tracker, *pair)
             continue
 
+        # ===== SCHRITT 4c: ÜBERNAHME GEGEN AKTIEN (TC mit neuem Papier) =====
+        if corporate_action_type(trade) in CASH_MERGER_TYPES and str(trade.get('actionID')) in stock_mergers:
+            with db.transaction():
+                pair = _handle_symbol_change(trade, merger_buffer, repo, table_trades_raw)
+                if pair:
+                    process_stock_merger(repo, tracker, *pair)
+            continue
+
         # Jeder Raw-Trade wird atomar verarbeitet: alle DB-Operationen (Kampagne,
         # Ledger, Open/Close, processed-Flag) werden gemeinsam committed oder
         # bei Exception komplett zurückgerollt.
@@ -413,9 +524,9 @@ def process_trades(environment: str, table_pref: str, table_trades_raw, ignore_o
 
     progress.done(f"{total} Trades verarbeitet  [{env_up}]")
 
-    for aid, legs in symbol_change_buffer.items():
+    for aid, legs in list(symbol_change_buffer.items()) + list(merger_buffer.items()):
         # Teil fehlt (z. B. im nächsten Bericht) — Zeile bleibt unverarbeitet für den nächsten Lauf
-        logger.warning(f"Umbenennung actionID {aid} ({legs[0].get('symbol')}): zweiter Teil fehlt — "
+        logger.warning(f"Kapitalmaßnahme actionID {aid} ({legs[0].get('symbol')}): zweiter Teil fehlt — "
                        f"bleibt unverarbeitet bis zum nächsten Lauf")
 
     # Letztes Trade-Datum für Kampagnen-Cleanup verwenden (nicht das aktuelle Systemdatum)

@@ -1,7 +1,7 @@
 import pandas as pd
 from src.utils.div_utils import to_decimal
 from src.utils.div_utils import compute_checksum, parse_datetime_flex
-from src.utils.corporate_utils import SPLIT_TYPES
+from src.utils.corporate_utils import CASH_MERGER_TYPES, SPLIT_TYPES
 import uuid
 
 
@@ -210,11 +210,28 @@ def extract_optioneae_for_db(stmt, logger):
     return pd.DataFrame(eae_data) if eae_data else pd.DataFrame()
 
 
+def cash_merger_fields(quantity, proceeds) -> dict:
+    """
+    Übernahme (Typ TC, Bargeld-Teil): IBKR liefert nur proceeds (Abfindung), kein netCash, kein
+    buySell und keinen Preis. Ohne diese Felder bucht die Verarbeitung den Verkauf als Eindeckung
+    (STK_BUY_CLOSE) mit netcash 0 — der Erlös fehlte im Kampagnen-Ledger (bis 2026-12-28).
+    Eine Kommission fällt bei der Übernahme nicht an, netCash = proceeds.
+    """
+    qty = to_decimal(quantity)
+    proc = to_decimal(proceeds)
+    fields = {"netCash": proc, "buySell": "SELL" if qty < 0 else "BUY"}
+    if qty != 0 and proc != 0:
+        # Neue Aktien einer Aktien-Übernahme (proceeds 0) behalten Preis 0 — sonst änderte sich
+        # ihre Prüfsumme ("0" statt "0.0") und alte XMLs würden erneut importiert
+        fields["tradePrice"] = abs(proc / qty)
+    return fields
+
+
 def extract_corporateaction_for_db(stmt, logger):
     ca_data = []
     for elem in stmt.findall(".//CorporateAction"):
         c = elem.attrib
-        ca_data.append({
+        row = {
             "symID": None,
             "assetCategory": c.get("assetCategory"),
             "subCategory": c.get("subCategory"),
@@ -257,7 +274,10 @@ def extract_corporateaction_for_db(stmt, logger):
             "opt_strategyID": "",  # Platzhalter für spätere Verknüpfung
             "checksum": None,
             "processed": 0
-        })
+        }
+        if c.get("type") in CASH_MERGER_TYPES:
+            row.update(cash_merger_fields(row["quantity"], row["proceeds"]))
+        ca_data.append(row)
     return pd.DataFrame(ca_data) if ca_data else pd.DataFrame()
 
 

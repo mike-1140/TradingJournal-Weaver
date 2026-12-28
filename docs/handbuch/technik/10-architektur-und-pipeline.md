@@ -397,7 +397,7 @@ Kursbewegungen — ist nicht umgesetzt: keine Tranchen, kein P&L, keine Kampagne
 | `SS` | Stock Split (Forward) | Fall SPLIT |
 | `FS` | Forward Split | Fall SPLIT |
 | `IC` | neue ISIN/CUSIP, oft neues Kürzel | Fall UMBENENNUNG |
-| `TC` | Übernahme gegen Bargeld | normaler Schließ-Trade (siehe Fall UMBENENNUNG) |
+| `TC` | Übernahme (Fusion) gegen Bargeld und/oder Aktien | Fall ÜBERNAHME |
 | alle anderen (z. B. `DI` Dividende, Spin-off) | — | **Stopp** des Environments |
 
 Der Typ steht in `trades_raw.split_type` — seit 2026-12-21 für **jede** Kapitalmaßnahme, vorher
@@ -764,7 +764,11 @@ liefert.
 
 **Reverse Split mit offener Option** (PAPER, OMEX 1:25 am 29.10.2026, Bull Put Spread 1/1,5
 offen, Zuteilung und Ausübung am 18.12.2026): IBKR bucht für die Optionen **keine**
-`CorporateAction`. Die `conid` bleibt, nur der Name ändert sich (`AOMC1 261218P00001000`,
+`CorporateAction` — sie werden stillschweigend umgestellt. Erkennbar ist das nur am Namen im
+Kontoauszug: am Vortag (28.10.) hieß die Option `OMEX.OLD`, ab dem Split-Tag `OMEX1 18DEC26`.
+Beim Forward Split liefert IBKR dagegen Options-Zeilen (TQQQ, siehe Grenzen unten). Das Journal
+kennt die Liefermenge eines angepassten Kontrakts nicht (es speichert nur `multiplier` 100); die
+4 Aktien je Kontrakt zeigen sich erst bei Zuteilung oder Ausübung. Die `conid` bleibt, nur der Name ändert sich (`AOMC1 261218P00001000`,
 Basiswert `OMEX1`); `strike` und `multiplier` (100) bleiben, der Kontrakt liefert aber nur noch
 4 statt 100 Aktien (100 / 25). Zuteilung und Ausübung kommen als 4 Aktien zum Preis
 Strike × 100 / 4 (Strike 1 → 25). Verfall, Zuteilung und Rückkauf finden die alte Tranche über
@@ -785,8 +789,8 @@ UMBENENNUNG).
   dort liefert IBKR keine Options-Zeilen, das Problem tritt nicht auf.
 - **Mehr als zwei Zeilen je `actionID`** (z. B. mehrere Options-Strikes in einer
   Kapitalmaßnahme) passen nicht ins Paar-Schema; ab der dritten Zeile beginnt ein neues Paar.
-- **Andere Kapitalmaßnahmen:** siehe Fall UMBENENNUNG (Umbenennung, Übernahme gegen Bargeld,
-  Stopp bei allen übrigen Typen).
+- **Andere Kapitalmaßnahmen:** siehe Fall UMBENENNUNG und Fall ÜBERNAHME (Stopp bei allen
+  übrigen Typen).
 
 #### Fall UMBENENNUNG: neue ISIN oder neues Kürzel (`IC`)
 
@@ -823,11 +827,49 @@ für dieselbe Position eine neue Kampagne.
 einer neuen Kampagne. Der nächste Verkauf aus dieser Tranche brach mit
 `ValidationError: Missing required field: tradeID` ab.
 
-**Übernahme gegen Bargeld (`TC`)** läuft als normaler Schließ-Trade: eine Zeile mit negativer
-Menge, Preis 0, `proceeds` = Abfindung. Gewinn/Verlust in `trades_close` stimmt (berechnet aus
-`proceeds`), aber `netCashClose` und das `netcash` im Ledger sind 0 (IBKR liefert hier kein
-`netCash`), und die Ledger-Action heißt `STK_BUY_CLOSE` statt `STK_SELL_CLOSE` (die Zeile hat
-kein `buySell`). Echte Daten: CBZ (03.11.2026, 55 $ je Aktie) und DV (01.12.2026, 13,60 $), PAPER.
+#### Fall ÜBERNAHME: Fusion gegen Bargeld und/oder Aktien (`TC`)
+
+**Woher die Daten kommen:** Zeilen vom Typ `TC` mit gemeinsamer `actionID`; das alte Papier geht
+mit negativer Menge raus, `proceeds` = Barabfindung. IBKR liefert dabei weder `netCash` noch
+`buySell` noch einen Preis. Bei einer Übernahme gegen Aktien kommt eine zweite Zeile mit dem
+neuen Papier (positive Menge, `proceeds` 0) dazu. Echte Daten (PAPER):
+
+| Symbol | Datum | Art | Zeilen |
+|---|---|---|---|
+| CBZ | 03.11.2026 | Bargeld, 55 $ je Aktie | `CBZ −182`, `proceeds` 10.010 |
+| DV | 01.12.2026 | Bargeld, 13,60 $ je Aktie | `DV −684`, `proceeds` 9.302,40 |
+| CHMI | 22.12.2026 | Aktien + Bargeld: 0,3063 MITT + 0,93 $ je Aktie | `CHMI −134` (`proceeds` 124,62) / `MITT +41,0442` |
+
+**Import** (`cash_merger_fields()` in `day_trade_processor.py`): `netCash` = `proceeds` (keine
+Kommission), `buySell` aus dem Vorzeichen der Menge, Preis = Abfindung ÷ Stückzahl. Die Zeile des
+neuen Papiers behält Preis 0 (sonst änderte sich ihre Prüfsumme und alte XMLs würden doppelt
+importiert).
+
+**Verarbeitung** — `classify_mergers()` ordnet je `actionID` ein (vor der Schleife):
+
+```
+nur Zeilen mit negativer Menge   → Bargeld-Übernahme: normaler Schließ-Trade
+                                   (STK_SELL_CLOSE, netcash = Abfindung, P&L wie beim Verkauf)
+eine negative + eine positive    → Übernahme gegen Aktien: process_stock_merger()
+  (beide Aktien)                   (Paar puffern wie bei IC, eine Transaktion):
+                                     offene Tranchen → neues Papier, Menge × Verhältnis,
+                                     Einstand minus anteiliger Barausgleich, Kaufdatum + tradeID bleiben
+                                     Kampagne läuft unter neuem Kürzel weiter (rename_symbol)
+                                     Ledger STOCK_MERGER: netcash = Barausgleich, P&L 0,
+                                     inventory_delta = neue − alte Menge
+                                   offener Bestand ≠ IBKR-Menge oder short → Abbruch (Rollback)
+alles andere (mehrere neue Papiere, Optionen, nur positive Zeile)
+                                 → Stopp des Environments mit Meldung
+```
+
+Wie bei IBKR entsteht bei der Übernahme gegen Aktien **kein** realisierter Gewinn/Verlust; er
+fällt erst beim Verkauf des neuen Papiers an. Beispiel CHMI: 134 Aktien für 392,28 $ → 41,0442
+MITT mit Einstand 267,66 $ (392,28 − 124,62).
+
+**Vor dem Fix vom 2026-12-28** lief `TC` als normaler Trade ohne `netCash` und `buySell`:
+Bargeld-Übernahmen mit richtigem P&L, aber `netcash` 0 und `STK_BUY_CLOSE` im Ledger; bei CHMI
+zusätzlich ein falscher Verlust (−266,66 $) und MITT als neue Position mit Einstand 0 ohne
+`tradeID` (ein späterer Verkauf wäre mit `Missing required field: tradeID` abgebrochen).
 
 **Alle übrigen Typen** (Spin-off, Dividende in Aktien, Delisting, …) und Kapitalmaßnahmen ohne
 Typ halten die Verarbeitung des Environments an (`find_unknown_corporate_actions()`, Exit-Code 1,
@@ -871,7 +913,7 @@ Seit 2026-05 werden **feingranulare Actions** geschrieben — statt generischem 
 | Optionen: Eröffnung | `OPT_PUT_SELL`, `OPT_PUT_BUY`, `OPT_CALL_SELL`, `OPT_CALL_BUY` | Fall 1 |
 | Optionen: Schließung | `OPT_PUT_BUY_CLOSE`, `OPT_PUT_SELL_CLOSE`, `OPT_CALL_BUY_CLOSE`, `OPT_CALL_SELL_CLOSE` + `*_PARTIAL`-Varianten | Fall 2c bzw. 2a |
 | Options-Events | `OPTION_EXPIRATION`, `OPTION_EXERCISE`, `CASH_SETTLEMENT` | OptionEAE (Verfall / Ausübung+Assignment / Barausgleich) |
-| Sonstiges | `TRADE_REVERSAL_OPEN`, `STOCK_SPLIT` | Fall 2b Remainder / CorporateAction |
+| Sonstiges | `TRADE_REVERSAL_OPEN`, `STOCK_SPLIT`, `STOCK_MERGER` | Fall 2b Remainder / Split / Übernahme gegen Aktien |
 
 **Hinweis:** Die generischen Bezeichnungen `TRADE_OPEN`, `TRADE_CLOSE_FULL`, `TRADE_CLOSE_PARTIAL` in den Fallbeschreibungen oben (Abschnitt 6.2) stehen stellvertretend für die jeweilige feingranulare Action. Ältere Datenbestände können noch die generischen Actions enthalten; TradingJournal kennt beide Varianten, ein Neuaufbau per Summary-Re-Import schreibt die feingranularen.
 
@@ -1613,7 +1655,7 @@ TradingJournal-Weaver/
 │   │   └── db_access.py         ← DBAccess (SQL) + TradeRepository (Domain-Queries)
 │   └── utils/
 │       ├── div_utils.py         ← to_decimal(), compute_checksum(), calculate_hold_metrics()
-│       ├── corporate_utils.py   ← Typen der Kapitalmaßnahmen (Split, IC, TC, bekannte Typen)
+│       ├── corporate_utils.py   ← Typen der Kapitalmaßnahmen (Split, IC, TC = Übernahme, bekannte Typen)
 │       └── path_utils.py        ← get_project_root()
 ├── tools/
 │   └── maintenance/

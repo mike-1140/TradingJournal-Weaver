@@ -23,13 +23,15 @@ Wird eine Grenze behoben, verschwindet sie aus diesem Kapitel.
 
 #### Nur einige Kapitalmaßnahmen werden verarbeitet
 
-Eigene Logik haben Splits (`RS`, `FS`, `SS`) und Umbenennungen mit neuer ISIN (`IC`).
-Übernahmen gegen Bargeld (`TC`) laufen als normaler Verkauf: Gewinn/Verlust stimmt, der
-Geldbetrag fehlt aber im Kampagnen-Ledger. Alle anderen Typen (Spin-off, Delisting, …) halten die
-Verarbeitung des Environments mit einer Meldung an, statt still falsch zu buchen.
-*Schon vorgekommen:* Umbenennung einmal, Übernahme gegen Bargeld zweimal, andere Typen nie.
+Eigene Logik haben Splits (`RS`, `FS`, `SS`), Umbenennungen mit neuer ISIN (`IC`) und
+Übernahmen (`TC`) gegen Bargeld oder gegen genau ein neues Papier (mit oder ohne Barausgleich).
+Übernahmen in anderer Form (mehrere neue Papiere, Optionen) und alle anderen Typen (Spin-off,
+Delisting, …) halten die Verarbeitung des Environments mit einer Meldung an, statt still falsch
+zu buchen.
+*Schon vorgekommen:* Umbenennung einmal, Übernahme gegen Bargeld zweimal, gegen Aktien und
+Bargeld einmal, andere Typen nie.
 *Details:* [Architektur und Import-Pipeline](10-architektur-und-pipeline.md), § 6.2
-„Fall UMBENENNUNG“.
+„Fall UMBENENNUNG“ und „Fall ÜBERNAHME“.
 
 #### Kein Forex-Trading
 

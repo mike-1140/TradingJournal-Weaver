@@ -69,7 +69,7 @@ XML files (C:\Trade_XML\incoming_mail\ + incoming_api\, alle *.xml)
 | `src/trade_schemas/open_trade.py` | `OpenTradeSchema` — validation, `to_closed_trade()`, `partial_close_new_open()` |
 | `src/trade_schemas/closed_trade.py` | `ClosedTradeSchema` — validation and logging |
 | `src/utils/div_utils.py` | `to_decimal()`, `compute_checksum()`, `calculate_hold_metrics()` |
-| `src/utils/corporate_utils.py` | CorporateAction-Typen: Splits (`RS/SS/FS`), Umbenennung (`IC`), Barübernahme (`TC`), bekannte Typen; `trades_raw.split_type` trägt seit 2026-12-21 jeden Typ |
+| `src/utils/corporate_utils.py` | CorporateAction-Typen: Splits (`RS/SS/FS`), Umbenennung (`IC`), Übernahme (`TC`, Bargeld und/oder Aktien), bekannte Typen; `trades_raw.split_type` trägt seit 2026-12-21 jeden Typ |
 
 ---
 
@@ -101,6 +101,7 @@ IBKR sign convention: **BUY → netCash negative, SELL → netCash positive**
 | Reversal | `remaining_qty != 0` after loop | INSERT `trades_open` with status=REV_OPEN |
 | Split | `is_split == True` | Check vor `process_row_and_get_campaign()` — keine PENDING/ACTIVE-Zyklen; campaign_id aus `tracker.holdings`; `h['shares']` wird mit Faktor angepasst |
 | Umbenennung | `split_type == 'IC'` (CorporateAction, neue ISIN) | Paar je `actionID` → `process_symbol_change()`: offene Tranchen auf neues Symbol/conid (Einstand, tradeID bleiben), Options-Underlying umgestellt, `tracker.rename_symbol()` (Kampagne läuft weiter), kein Ledger-Eintrag |
+| Übernahme | `split_type == 'TC'` | `classify_mergers()` je `actionID`: nur negative Zeilen → normaler Schließ-Trade (Import setzt `netCash = proceeds`, `buySell`, Preis); eine negative + eine positive → `process_stock_merger()` (Umbuchung auf neues Papier, Einstand minus Barausgleich, Ledger `STOCK_MERGER` ohne P&L); andere Formen → Stopp |
 | Unbekannte CorporateAction | Typ nicht in `KNOWN_CORPORATE_ACTION_TYPES` oder leer | Environment wird nicht verarbeitet (`find_unknown_corporate_actions()`, Exit 1) |
 
 Optionen werden der Kampagne der offenen Tranche mit gleicher `conid` zugeordnet (`_campaign_row()`), weil IBKR angepasste Optionen nach Split/Umbenennung unter eigenem Basiswert führt (z. B. `OMEX1`).

@@ -33,7 +33,7 @@ Vorlage [„Beispiel für ungetesteten Fall“](https://github.com/mike-1140/Tra
 | 3 | Teil-Zuteilung (z. B. 2 von 5 verkauften Puts) | nie | niedrig — Code angepasst, Bestätigung mit echten Daten fehlt |
 | 4 | Vorzeitige Zuteilung des verkauften Beins eines Spreads | bei einer einzelnen Option ja, bei einem Spread nie | mittel |
 | 5 | Ausübung eigener Optionen mit Aktienlieferung | bei Puts im Spread ja, bei Calls nie | mittel |
-| 6 | Spin-off, Delisting und andere Kapitalmaßnahmen | Symbolwechsel und Übernahme gegen Bargeld ja, Rest nie | mittel — hält die Verarbeitung an |
+| 6 | Spin-off, Delisting und andere Kapitalmaßnahmen | Symbolwechsel und Übernahme (Bargeld, Aktien + Bargeld) ja, Rest nie | mittel — hält die Verarbeitung an |
 | 7 | Rolls und schließende Combo-Orders: Feld `openCloseIndicator` | ja, aber Feld ungeprüft | mittel |
 | 8 | Futures und Optionen auf Futures | nie | niedrig |
 | 9 | Konto mit anderer Basiswährung als EUR | nie | niedrig |
@@ -197,7 +197,7 @@ gleichzeitig der verkaufte Put zugeteilt wurde: Option und Aktien-Trade kommen a
 ## 6. Spin-off, Delisting und andere Kapitalmaßnahmen
 
 **Worum es geht:** Eigens behandelt werden Splits, Umbenennungen mit neuer ISIN (Typ `IC`) und
-Übernahmen gegen Bargeld (Typ `TC`). Jeder andere Typ hält die Verarbeitung an, damit nichts
+Übernahmen (Typ `TC`) gegen Bargeld oder gegen ein neues Papier. Jeder andere Typ hält die Verarbeitung an, damit nichts
 falsch gebucht wird — bis die Behandlung ergänzt ist, bleiben die Daten dann liegen.
 
 **Bisher gesehen:**
@@ -208,11 +208,14 @@ falsch gebucht wird — bis die Behandlung ergänzt ist, bleiben die Daten dann 
 <CorporateAction type="IC" actionID="180708511" assetCategory="STK" symbol="OMEX" quantity="-16" ... />
 <!-- Übernahme gegen Bargeld: eine Zeile, proceeds = Abfindung -->
 <CorporateAction type="TC" actionID="177825328" assetCategory="STK" symbol="CBZ" quantity="-182" proceeds="10010" ... />
+<!-- Übernahme gegen Aktien + Bargeld: Paar mit gleicher actionID, neues Papier mit proceeds 0 -->
+<CorporateAction type="TC" actionID="180979240" assetCategory="STK" symbol="CHMI" quantity="-134" proceeds="124.62" ... />
+<CorporateAction type="TC" actionID="180979240" assetCategory="STK" symbol="MITT" quantity="41.0442" proceeds="0" ... />
 ```
 
 **Fragen:**
 
-1. Welcher **Typ** (`type`) steht in der XML für Spin-off, Fusion gegen Aktien und Delisting?
+1. Welcher **Typ** (`type`) steht in der XML für Spin-off und Delisting? Wie sieht eine Fusion mit mehreren neuen Papieren oder mit offenen Optionen aus?
 2. Kommen die Zeilen als Paar (alt raus, neu rein) mit derselben `actionID`?
 3. Bei einem **Spin-off**: Wie wird der Einstandspreis zwischen alter und neuer Aktie aufgeteilt —
    steht das in der XML?

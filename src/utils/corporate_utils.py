@@ -10,7 +10,9 @@ SPLIT_TYPES = {"RS",  # "REVERSE_SPLIT"
 # wird als Umbuchung der offenen Tranchen verarbeitet, nicht als Verkauf + Neukauf
 SYMBOL_CHANGE_TYPES = {"IC"}
 
-# Übernahme gegen Bargeld — läuft als normaler Schließ-Trade durch
+# Übernahme (Fusion). Nur Bargeld (nur Zeilen mit negativer Menge je actionID) → normaler
+# Schließ-Trade; gegen Aktien (+ ggf. Bargeld, zusätzlich eine Zeile mit positiver Menge) →
+# Umbuchung auf das neue Papier wie bei IC (process_stock_merger)
 CASH_MERGER_TYPES = {"TC"}
 
 # Alle Typen, die process_ibkr_trades.py kennt. Unbekannte Typen halten die

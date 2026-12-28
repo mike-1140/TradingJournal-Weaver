@@ -230,3 +230,128 @@ class TestKampagneLaeuftWeiter:
         assert tracker.rename_symbol("OMEX", "AOMC") is None
         assert tracker.holdings["AOMC"]["campaign_id"] == 400
         assert tracker.db_conn.writes == []
+
+
+class TestUebernahmeGegenBargeld:
+    # Regressionstest (2026-12-28): Bei TC (CBZ, 55 $ je Aktie) fehlte der Erloes im Ledger
+    # (netcash 0) und die Buchung hiess STK_BUY_CLOSE statt STK_SELL_CLOSE.
+    def _tc_row(self):
+        stmt = ET.fromstring(
+            '<FlexStatement><CorporateActions><CorporateAction assetCategory="STK" symbol="CBZ" '
+            'conid="1234" underlyingSymbol="CBZ" multiplier="1" reportDate="03/11/2026" '
+            'quantity="-182" proceeds="10010" type="TC" actionID="177825328" currency="USD" '
+            'fxRateToBase="0.89352"/></CorporateActions></FlexStatement>')
+        return extract_corporateaction_for_db(stmt, DummyLogger()).iloc[0].to_dict()
+
+    def test_import_traegt_abfindung_richtung_und_preis(self):
+        row = self._tc_row()
+        assert row["netCash"] == Decimal("10010")
+        assert row["buySell"] == "SELL"
+        assert row["tradePrice"] == Decimal("55")
+
+    def test_uebernahme_bucht_verkauf_mit_erloes(self):
+        repo, tracker = _Repo(), FakeInventoryTracker()
+        repo.seed_open_trade(
+            symbol="CBZ", assetCategory="STK", conid="1234", quantity=Decimal("182"),
+            tradePrice=Decimal("54.94"), netCash=Decimal("-10000.0805"), proceeds=Decimal("-9999.08"),
+            ibCommission=Decimal("-1.0005"), dateTime=datetime(2026, 10, 20), buySell="BUY",
+            currency="USD", fxRateToBase=Decimal("0.9"), tradeID="T1",
+        )
+        row = self._tc_row()
+        row.update(id=752, status=None)
+
+        process_raw_trade(DummyLogger(), row, repo, tracker, campaign_id=348)
+
+        [closed] = repo.closed_trades
+        assert closed["netCashClose"] == Decimal("10010")
+        assert closed["closedBy"] == "SELL"
+        assert closed["profit"] == Decimal("10.92")
+        [ledger] = tracker.ledger_calls
+        assert ledger["action"] == "STK_SELL_CLOSE"
+        assert ledger["netcash"] == Decimal("10010")
+
+
+from src.process_ibkr_trades import classify_mergers, process_stock_merger  # noqa: E402
+import pytest  # noqa: E402
+
+
+class _MergerTracker(_RenameTracker):
+    def __init__(self):
+        super().__init__()
+        self.holdings = {"MITT": {"campaign_id": 329, "shares": Decimal("134")}}
+
+    def rename_symbol(self, old_symbol, new_symbol):
+        self.renamed.append((old_symbol, new_symbol))
+        return 329
+
+
+def _merger_legs():
+    old = {"id": 773, "actionID": "180979240", "split_type": "TC", "assetCategory": "STK", "symbol": "CHMI",
+           "conid": "111", "quantity": Decimal("-134"), "proceeds": Decimal("124.62"), "currency": "USD",
+           "fxRateToBase": Decimal("0.95"), "dateTime": datetime(2026, 12, 22)}
+    new = {"id": 774, "actionID": "180979240", "split_type": "TC", "assetCategory": "STK", "symbol": "MITT",
+           "underlyingSymbol": "MITT", "conid": "222", "quantity": Decimal("41.0442"),
+           "proceeds": Decimal("0"), "dateTime": datetime(2026, 12, 22)}
+    return old, new
+
+
+class TestUebernahmeGegenAktien:
+    # Regressionstest (2026-12-28): CHMI -> MITT (Aktien + 0,93 $ je Aktie) lief als Verkauf fuer
+    # 124,62 $ (falscher Verlust -266,66) und MITT mit Einstand 0 ohne tradeID.
+    def test_einordnung_nach_zeilen_je_action_id(self):
+        old, new = _merger_legs()
+        df = pd.DataFrame([
+            old, new,
+            {"actionID": "2", "split_type": "TC", "assetCategory": "STK", "symbol": "CBZ", "quantity": Decimal("-182")},
+            {"actionID": "3", "split_type": "TC", "assetCategory": "STK", "symbol": "A", "quantity": Decimal("-10")},
+            {"actionID": "3", "split_type": "TC", "assetCategory": "STK", "symbol": "B", "quantity": Decimal("5")},
+            {"actionID": "3", "split_type": "TC", "assetCategory": "STK", "symbol": "C", "quantity": Decimal("2")},
+            {"actionID": "0", "split_type": None, "assetCategory": "STK", "symbol": "WDAY", "quantity": Decimal("-1")},
+        ])
+
+        stock, problems = classify_mergers(df)
+
+        assert stock == {"180979240"}          # CBZ (nur Bargeld) laeuft normal
+        assert len(problems) == 1 and "actionID 3" in problems[0]   # zwei neue Papiere
+
+    def test_tranche_wird_umgebucht_ohne_gewinn(self):
+        repo, tracker = _Repo(), _MergerTracker()
+        repo.seed_open_trade(
+            symbol="CHMI", underlyingSymbol="CHMI", assetCategory="STK", conid="111", quantity=Decimal("134"),
+            tradePrice=Decimal("2.92"), netCash=Decimal("-392.2804"), proceeds=Decimal("-391.28"),
+            ibCommission=Decimal("-1.0004"), dateTime=datetime(2026, 8, 17), tradeID="1810860831",
+        )
+
+        process_stock_merger(repo, tracker, *_merger_legs())
+
+        [t] = repo._open_trades
+        assert (t["symbol"], t["conid"], t["tradeID"]) == ("MITT", "222", "1810860831")
+        assert t["quantity"] == Decimal("41.0442")
+        assert t["netCash"] == Decimal("-267.6604")       # Einstand minus Barausgleich
+        assert t["proceeds"] == Decimal("-266.66")
+        assert t["dateTime"] == datetime(2026, 8, 17)
+        [ledger] = tracker.ledger_calls
+        assert ledger["action"] == "STOCK_MERGER"
+        assert ledger["netcash"] == Decimal("124.62") and ledger["pnl"] == 0
+        assert ledger["quantity"] == Decimal("-92.9558")
+        assert tracker.holdings["MITT"]["shares"] == Decimal("41.0442")
+        assert repo.closed_trades == []                   # kein Verkauf, kein P&L
+
+    def test_abweichender_bestand_wird_nicht_verbucht(self):
+        repo, tracker = _Repo(), _MergerTracker()
+        repo.seed_open_trade(symbol="CHMI", assetCategory="STK", conid="111", quantity=Decimal("100"),
+                             tradePrice=Decimal("2.92"), netCash=Decimal("-292"), proceeds=Decimal("-292"))
+
+        with pytest.raises(ValueError, match="offener Bestand 100"):
+            process_stock_merger(repo, tracker, *_merger_legs())
+        assert repo._open_trades[0]["symbol"] == "CHMI"
+
+    def test_neue_aktie_behaelt_preis_und_pruefsumme(self):
+        # Preis bleibt "0.0" wie vor dem Fix — sonst aendert sich die Pruefsumme und alte XMLs
+        # wuerden doppelt importiert
+        stmt = ET.fromstring(
+            '<FlexStatement><CorporateActions><CorporateAction assetCategory="STK" symbol="MITT" '
+            'conid="222" multiplier="1" reportDate="22/12/2026" quantity="41.0442" proceeds="0" '
+            'type="TC" actionID="180979240" currency="USD"/></CorporateActions></FlexStatement>')
+        row = extract_corporateaction_for_db(stmt, DummyLogger()).iloc[0]
+        assert str(row["tradePrice"]) == "0.0"

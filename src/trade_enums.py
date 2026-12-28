@@ -64,3 +64,4 @@ class LedgerAction(str, Enum):
     # --- Sonstiges ---
     TRADE_REVERSAL_OPEN = "TRADE_REVERSAL_OPEN"  # Reversal nach Richtungswechsel
     STOCK_SPLIT         = "STOCK_SPLIT"           # Aktien-Split / Reverse Split
+    STOCK_MERGER        = "STOCK_MERGER"          # Übernahme gegen Aktien (+ Barausgleich), kein P&L
